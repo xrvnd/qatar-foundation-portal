@@ -10,6 +10,43 @@ generateCaptcha('login');
 generateCaptcha('signup');
 generateCaptcha('forgot');
 
+/** Same-origin API calls; session cookie sent with credentials */
+const API_ROOT = '';
+
+async function apiJson(path, { method = 'GET', body = undefined } = {}) {
+    const opts = {
+        method,
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' }
+    };
+    if (body !== undefined) opts.body = JSON.stringify(body);
+    const res = await fetch(API_ROOT + path, opts);
+    let data = {};
+    const text = await res.text();
+    if (text) {
+        try {
+            data = JSON.parse(text);
+        } catch (_) {
+            data = { error: text };
+        }
+    }
+    return { res, data };
+}
+
+const SELECT_CATEGORY_TO_API = {
+    technology: 'Technology',
+    business: 'Business',
+    design: 'Design',
+    marketing: 'Marketing',
+    data: 'Data Science',
+    other: 'Other'
+};
+const API_CATEGORY_TO_SELECT = Object.fromEntries(
+    Object.entries(SELECT_CATEGORY_TO_API).map(([k, v]) => [v, k])
+);
+
+let editingOpportunityId = null;
+
 // ===== PAGE NAVIGATION =====
 function showPage(pageId) {
     document.querySelectorAll('.form-page').forEach(p => p.classList.remove('active'));
@@ -66,24 +103,37 @@ function checkStrength(val) {
 }
 
 // ===== SHOW DASHBOARD =====
-function showDashboard(email) {
+function showDashboard(admin) {
     document.getElementById('authWrapper').style.display = 'none';
     document.getElementById('dashboardWrapper').classList.add('active');
     document.body.style.alignItems = 'stretch';
 
-    // Personalize
-    const name = email.split('@')[0];
-    const displayName = name.charAt(0).toUpperCase() + name.slice(1);
-    document.getElementById('dashName').textContent = displayName;
-    document.getElementById('dashAvatar').textContent = displayName.substring(0, 2).toUpperCase();
+    const email = admin && admin.email ? admin.email : '';
+    const fullName = admin && admin.full_name ? String(admin.full_name).trim() : '';
+    let displayName = fullName;
+    if (!displayName && email) {
+        const local = email.split('@')[0];
+        displayName = local.charAt(0).toUpperCase() + local.slice(1);
+    }
+    if (!displayName) displayName = 'Admin';
 
-    // Show menu toggle on mobile
+    document.getElementById('dashName').textContent = displayName;
+    const parts = displayName.split(/\s+/).filter(Boolean);
+    let initials = parts.map(function (w) { return w[0]; }).join('').substring(0, 2).toUpperCase();
+    if (!initials) initials = displayName.substring(0, 2).toUpperCase();
+    document.getElementById('dashAvatar').textContent = initials;
+
     if (window.innerWidth <= 768) {
         document.getElementById('menuToggle').style.display = 'flex';
     }
+
+    loadOpportunities();
 }
 
-function handleLogout() {
+async function handleLogout() {
+    try {
+        await apiJson('/api/auth/logout', { method: 'POST' });
+    } catch (_) {}
     document.getElementById('dashboardWrapper').classList.remove('active');
     document.getElementById('authWrapper').style.display = 'flex';
     document.body.style.alignItems = '';
@@ -117,6 +167,7 @@ document.querySelectorAll('.nav-item[data-page]').forEach(item => {
         } else if (page === 'opportunity') {
             document.getElementById('opportunitySection').classList.add('active');
             document.getElementById('pageTitle').textContent = 'Opportunity Management';
+            loadOpportunities();
         } else if (page === 'reports') {
             document.getElementById('reportsSection').classList.add('active');
             document.getElementById('pageTitle').textContent = 'Reports and Analytics';
@@ -312,8 +363,144 @@ document.getElementById('collaboratorCoursesModal').addEventListener('click', fu
     }
 });
 
+// ===== OPPORTUNITIES (API) =====
+async function loadOpportunities() {
+    const grid = document.querySelector('.opportunities-grid');
+    if (!grid) return;
+
+    const { res, data } = await apiJson('/api/opportunities');
+    if (res.status === 401) {
+        showToast('Session expired. Please sign in again.');
+        document.getElementById('dashboardWrapper').classList.remove('active');
+        document.getElementById('authWrapper').style.display = 'flex';
+        showPage('loginPage');
+        return;
+    }
+    if (!res.ok) {
+        showToast((data && data.error) ? data.error : 'Could not load opportunities.');
+        return;
+    }
+
+    grid.innerHTML = '';
+    if (!Array.isArray(data) || data.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'opportunity-description';
+        empty.style.cssText = 'grid-column:1/-1;text-align:center;padding:24px;';
+        empty.textContent = 'No opportunities yet. Click "Add New Opportunity" to create one.';
+        grid.appendChild(empty);
+        return;
+    }
+
+    data.forEach(function (opp) {
+        grid.appendChild(buildOpportunityCard(opp));
+    });
+}
+
+function buildOpportunityCard(opp) {
+    const skills = Array.isArray(opp.skills_to_gain) ? opp.skills_to_gain : [];
+    const applicantsNum = opp.max_applicants != null ? opp.max_applicants : 0;
+    const applicantsLabel = applicantsNum + ' applicants';
+
+    const card = document.createElement('div');
+    card.className = 'opportunity-card';
+    card.dataset.opportunityId = String(opp.id);
+
+    const headerHtml = `
+                <div class="opportunity-card-header">
+                    <h5>${escapeHtml(opp.name)}</h5>
+                    <div class="opportunity-meta">
+                        <span><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>${escapeHtml(opp.duration)}</span>
+                        <span><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>${escapeHtml(opp.start_date)}</span>
+                    </div>
+                </div>
+                <p class="opportunity-description">${escapeHtml(opp.description)}</p>
+            `;
+
+    const skillsHtml = `<div class="opportunity-skills"><div class="opportunity-skills-label">Skills You'll Gain</div><div class="skills-tags">
+                ${skills.map(function (s) { return '<span class="skill-tag">' + escapeHtml(s) + '</span>'; }).join('')}
+            </div></div>`;
+
+    const footerHtml = `
+                <div class="opportunity-footer">
+                    <span class="applicants-count">${escapeHtml(applicantsLabel)}</span>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <button type="button" class="view-course-btn js-opp-view" style="width: auto; padding: 8px 16px;">View Details</button>
+                        <button type="button" class="view-course-btn js-opp-edit" style="width: auto; padding: 8px 16px;">Edit</button>
+                        <button type="button" class="view-course-btn js-opp-delete" style="width: auto; padding: 8px 16px;">Delete</button>
+                    </div>
+                </div>
+            `;
+
+    card.innerHTML = headerHtml + skillsHtml + footerHtml;
+
+    card.querySelector('.js-opp-view').addEventListener('click', function () {
+        openOpportunityDetails(opp.name, {
+            duration: opp.duration,
+            startDate: opp.start_date,
+            description: opp.description,
+            skills: skills,
+            applicants: applicantsNum,
+            futureOpportunities: opp.future_opportunities,
+            prerequisites: ''
+        });
+    });
+    card.querySelector('.js-opp-edit').addEventListener('click', function () {
+        openOpportunityModalForEdit(opp);
+    });
+    card.querySelector('.js-opp-delete').addEventListener('click', function () {
+        deleteOpportunityById(opp.id, opp.name);
+    });
+
+    return card;
+}
+
+function deleteOpportunityById(id, name) {
+    if (!window.confirm('Delete opportunity "' + name + '"? This cannot be undone.')) return;
+    apiJson('/api/opportunities/' + id, { method: 'DELETE' }).then(function (result) {
+        const res = result.res;
+        const data = result.data;
+        if (res.status === 200) {
+            showToast('Opportunity deleted.');
+            loadOpportunities();
+        } else if (res.status === 403) {
+            showToast((data && data.error) ? data.error : 'Forbidden.');
+        } else if (res.status === 404) {
+            showToast((data && data.error) ? data.error : 'Not found.');
+        } else {
+            showToast((data && data.error) ? data.error : 'Delete failed.');
+        }
+    }).catch(function () {
+        showToast('Delete failed.');
+    });
+}
+
+function openOpportunityModalForEdit(opp) {
+    editingOpportunityId = opp.id;
+    const mh = document.querySelector('#opportunityModal .modal-header h3');
+    if (mh) mh.textContent = 'Edit Opportunity';
+    const submitBtn = document.querySelector('#opportunityForm button[type="submit"]');
+    if (submitBtn) submitBtn.textContent = 'Save Changes';
+
+    document.getElementById('oppName').value = opp.name;
+    document.getElementById('oppDuration').value = opp.duration;
+    document.getElementById('oppStartDate').value = opp.start_date;
+    document.getElementById('oppDescription').value = opp.description;
+    document.getElementById('oppSkills').value = Array.isArray(opp.skills_to_gain) ? opp.skills_to_gain.join(', ') : '';
+    document.getElementById('oppCategory').value = API_CATEGORY_TO_SELECT[opp.category] || '';
+    document.getElementById('oppFuture').value = opp.future_opportunities;
+    document.getElementById('oppMaxApplicants').value = opp.max_applicants != null ? String(opp.max_applicants) : '';
+
+    document.getElementById('opportunityModal').classList.add('active');
+}
+
 // ===== OPPORTUNITY MODAL =====
 function openOpportunityModal() {
+    editingOpportunityId = null;
+    const mh = document.querySelector('#opportunityModal .modal-header h3');
+    if (mh) mh.textContent = 'Add New Opportunity';
+    const submitBtn = document.querySelector('#opportunityForm button[type="submit"]');
+    if (submitBtn) submitBtn.textContent = 'Create Opportunity';
+    document.getElementById('opportunityForm').reset();
     document.getElementById('opportunityModal').classList.add('active');
 }
 
@@ -328,93 +515,85 @@ document.getElementById('opportunityModal').addEventListener('click', function(e
     }
 });
 
-// Handle opportunity form submission
-        document.getElementById('opportunityForm').addEventListener('submit', function(e) {
-            e.preventDefault();
+function escapeHtml(str) {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
 
-            // collect values
-            const name = document.getElementById('oppName').value.trim();
-            const duration = document.getElementById('oppDuration').value.trim();
-            const startDate = document.getElementById('oppStartDate').value;
-            const description = document.getElementById('oppDescription').value.trim();
-            const skillsRaw = document.getElementById('oppSkills').value.trim();
-            const category = document.getElementById('oppCategory').value;
-            const futureOpportunities = document.getElementById('oppFuture').value.trim();
-            const maxApplicants = document.getElementById('oppMaxApplicants').value.trim();
+// Handle opportunity form submission (create via POST or update via PUT)
+document.getElementById('opportunityForm').addEventListener('submit', function (e) {
+    e.preventDefault();
 
-            // basic validation
-            if (!name || !duration || !startDate || !description || !skillsRaw || !category || !futureOpportunities) {
-                showToast('Please fill all required fields');
-                return;
-            }
+    const name = document.getElementById('oppName').value.trim();
+    const duration = document.getElementById('oppDuration').value.trim();
+    const startDate = document.getElementById('oppStartDate').value;
+    const description = document.getElementById('oppDescription').value.trim();
+    const skillsRaw = document.getElementById('oppSkills').value.trim();
+    const categorySel = document.getElementById('oppCategory').value;
+    const futureOpportunities = document.getElementById('oppFuture').value.trim();
+    const maxApplicantsRaw = document.getElementById('oppMaxApplicants').value.trim();
 
-            // parse skills
-            const skills = skillsRaw.split(',').map(s => s.trim()).filter(Boolean);
+    if (!name || !duration || !startDate || !description || !skillsRaw || !categorySel || !futureOpportunities) {
+        showToast('Please fill all required fields');
+        return;
+    }
 
-            // create opportunity card element
-            const card = document.createElement('div');
-            card.className = 'opportunity-card';
+    const categoryApi = SELECT_CATEGORY_TO_API[categorySel];
+    if (!categoryApi) {
+        showToast('Please select a valid category');
+        return;
+    }
 
-            // header and meta
-            const headerHtml = `
-                <div class="opportunity-card-header">
-                    <h5>${escapeHtml(name)}</h5>
-                    <div class="opportunity-meta">
-                        <span><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>${escapeHtml(duration)}</span>
-                        <span><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>${escapeHtml(startDate)}</span>
-                    </div>
-                </div>
-                <p class="opportunity-description">${escapeHtml(description)}</p>
-            `;
-
-            // skills tags
-            const skillsHtml = `<div class="opportunity-skills"><div class="opportunity-skills-label">Skills You'll Gain</div><div class="skills-tags">
-                ${skills.map(s => `<span class="skill-tag">${escapeHtml(s)}</span>`).join('')}
-            </div></div>`;
-
-            // footer
-            const applicantsCount = maxApplicants ? `${parseInt(maxApplicants,10)} applicants` : '0 applicants';
-            const footerHtml = `
-                <div class="opportunity-footer">
-                    <span class="applicants-count">${escapeHtml(applicantsCount)}</span>
-                    <button class="view-course-btn" style="width: auto; padding: 8px 16px;">View Details</button>
-                </div>
-            `;
-
-            card.innerHTML = headerHtml + skillsHtml + footerHtml;
-
-            // wire up the View Details button to open details modal
-            const viewBtn = card.querySelector('.view-course-btn');
-            viewBtn.addEventListener('click', function() {
-                openOpportunityDetails(name, {
-                    duration: duration,
-                    startDate: startDate,
-                    description: description,
-                    skills: skills,
-                    applicants: maxApplicants ? parseInt(maxApplicants,10) : 0,
-                    futureOpportunities: futureOpportunities,
-                    prerequisites: ''
-                });
-            });
-
-            // append to grid
-            const grid = document.querySelector('.opportunities-grid');
-            if (grid) grid.appendChild(card);
-
-            showToast('Opportunity created successfully!');
-            closeOpportunityModal();
-            this.reset();
-        });
-
-        // small helper to avoid HTML injection when inserting text
-        function escapeHtml(str) {
-            return String(str)
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#39;');
+    const payload = {
+        name: name,
+        duration: duration,
+        start_date: startDate,
+        description: description,
+        skills_to_gain: skillsRaw.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
+        category: categoryApi,
+        future_opportunities: futureOpportunities
+    };
+    if (maxApplicantsRaw !== '') {
+        payload.max_applicants = parseInt(maxApplicantsRaw, 10);
+        if (isNaN(payload.max_applicants) || payload.max_applicants < 0) {
+            showToast('Maximum applicants must be a valid non-negative number');
+            return;
         }
+    }
+
+    const isEdit = editingOpportunityId != null;
+    const url = isEdit ? '/api/opportunities/' + editingOpportunityId : '/api/opportunities';
+    const method = isEdit ? 'PUT' : 'POST';
+
+    apiJson(url, { method: method, body: payload }).then(function (result) {
+        const res = result.res;
+        const data = result.data;
+        if (res.status === 200 || res.status === 201) {
+            showToast(isEdit ? 'Opportunity updated.' : 'Opportunity created successfully!');
+            closeOpportunityModal();
+            editingOpportunityId = null;
+            document.getElementById('opportunityForm').reset();
+            loadOpportunities();
+        } else if (res.status === 400 && data.errors) {
+            const first = Object.values(data.errors)[0];
+            showToast(first || 'Validation failed.');
+        } else if (res.status === 401) {
+            showToast('Please sign in again.');
+        } else if (res.status === 403) {
+            showToast((data && data.error) ? data.error : 'Forbidden.');
+        } else if (res.status === 404) {
+            showToast((data && data.error) ? data.error : 'Not found.');
+        } else {
+            showToast((data && data.error) ? data.error : 'Save failed.');
+        }
+    }).catch(function () {
+        showToast('Network error.');
+    });
+});
 
 // ===== QUICK ADD STUDENT MODAL =====
 function openQuickAddModal() {
@@ -632,53 +811,124 @@ function filterVerifiers() {
 }
 
 // ===== LOGIN =====
-document.getElementById('loginForm').addEventListener('submit', function(e) {
+document.getElementById('loginForm').addEventListener('submit', function (e) {
     e.preventDefault();
     clearAllErrors('loginForm');
     let valid = true;
     const email = document.getElementById('loginEmail').value.trim();
-    const password = document.getElementById('loginPassword').value.trim();
+    const password = document.getElementById('loginPassword').value;
     const captchaInput = document.getElementById('loginCaptchaInput').value.trim();
+    const rememberEl = document.querySelector('#loginForm .remember-me input[type="checkbox"]');
 
     if (!email || !isValidEmail(email)) { showError('loginEmailErr'); document.getElementById('loginEmail').classList.add('error'); valid = false; }
-    if (!password) { showError('loginPasswordErr','Please enter your password'); document.getElementById('loginPassword').classList.add('error'); valid = false; }
-    if (!captchaInput) { showError('loginCaptchaErr','Please enter the captcha code'); valid = false; }
-    else if (captchaInput !== captchas.login) { showError('loginCaptchaErr','Captcha does not match. Please try again.'); valid = false; generateCaptcha('login'); }
+    if (!password) { showError('loginPasswordErr', 'Please enter your password'); document.getElementById('loginPassword').classList.add('error'); valid = false; }
+    if (!captchaInput) { showError('loginCaptchaErr', 'Please enter the captcha code'); valid = false; }
+    else if (captchaInput !== captchas.login) { showError('loginCaptchaErr', 'Captcha does not match. Please try again.'); valid = false; generateCaptcha('login'); }
 
     if (!valid) { shakeForm('loginForm'); return; }
 
-    showToast('Login successful! Redirecting...');
-    setTimeout(() => showDashboard(email), 1200);
-    generateCaptcha('login');
+    const submitBtn = this.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+
+    apiJson('/api/auth/login', {
+        method: 'POST',
+        body: {
+            email: email,
+            password: password,
+            remember_me: !!(rememberEl && rememberEl.checked)
+        }
+    }).then(function (result) {
+        const res = result.res;
+        const data = result.data;
+        generateCaptcha('login');
+        if (res.status === 200) {
+            showToast(data.message || 'Login successful!');
+            showDashboard(data.admin);
+            document.getElementById('loginForm').reset();
+        } else if (res.status === 401) {
+            showError('loginPasswordErr', (data && data.error) ? data.error : 'Invalid email or password.');
+            document.getElementById('loginPassword').classList.add('error');
+            shakeForm('loginForm');
+        } else {
+            showError('loginPasswordErr', (data && data.error) ? data.error : 'Something went wrong. Please try again.');
+            document.getElementById('loginPassword').classList.add('error');
+            shakeForm('loginForm');
+        }
+    }).catch(function () {
+        generateCaptcha('login');
+        showError('loginPasswordErr', 'Network error. Please try again.');
+        document.getElementById('loginPassword').classList.add('error');
+        shakeForm('loginForm');
+    }).finally(function () {
+        if (submitBtn) submitBtn.disabled = false;
+    });
 });
 
 // ===== SIGNUP =====
-document.getElementById('signupForm').addEventListener('submit', function(e) {
+document.getElementById('signupForm').addEventListener('submit', function (e) {
     e.preventDefault();
     clearAllErrors('signupForm');
     let valid = true;
     const name = document.getElementById('signupName').value.trim();
     const email = document.getElementById('signupEmail').value.trim();
-    const password = document.getElementById('signupPassword').value.trim();
-    const confirmPassword = document.getElementById('signupConfirmPassword').value.trim();
+    const password = document.getElementById('signupPassword').value;
+    const confirmPassword = document.getElementById('signupConfirmPassword').value;
     const captchaInput = document.getElementById('signupCaptchaInput').value.trim();
 
     if (!name) { showError('signupNameErr'); document.getElementById('signupName').classList.add('error'); valid = false; }
     if (!email || !isValidEmail(email)) { showError('signupEmailErr'); document.getElementById('signupEmail').classList.add('error'); valid = false; }
     if (!password || password.length < 8) { showError('signupPasswordErr'); document.getElementById('signupPassword').classList.add('error'); valid = false; }
     if (!confirmPassword || password !== confirmPassword) { showError('signupConfirmPasswordErr'); document.getElementById('signupConfirmPassword').classList.add('error'); valid = false; }
-    if (!captchaInput) { showError('signupCaptchaErr','Please enter the captcha code'); valid = false; }
-    else if (captchaInput !== captchas.signup) { showError('signupCaptchaErr','Captcha does not match.'); valid = false; generateCaptcha('signup'); }
+    if (!captchaInput) { showError('signupCaptchaErr', 'Please enter the captcha code'); valid = false; }
+    else if (captchaInput !== captchas.signup) { showError('signupCaptchaErr', 'Captcha does not match.'); valid = false; generateCaptcha('signup'); }
 
     if (!valid) { shakeForm('signupForm'); return; }
-    showToast('Account created successfully!');
-    generateCaptcha('signup');
-    this.reset(); checkStrength('');
-    setTimeout(() => showPage('loginPage'), 1500);
+
+    const submitBtn = this.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+
+    apiJson('/api/auth/signup', {
+        method: 'POST',
+        body: {
+            full_name: name,
+            email: email,
+            password: password,
+            confirm_password: confirmPassword
+        }
+    }).then(function (result) {
+        const res = result.res;
+        const data = result.data;
+        generateCaptcha('signup');
+        if (res.status === 201) {
+            showToast(data.message || 'Account created successfully!');
+            document.getElementById('signupForm').reset();
+            checkStrength('');
+            setTimeout(function () { showPage('loginPage'); }, 800);
+        } else if (res.status === 409) {
+            showError('signupEmailErr', (data && data.error) ? data.error : 'An account with this email already exists.');
+            document.getElementById('signupEmail').classList.add('error');
+            shakeForm('signupForm');
+        } else if (res.status === 400 && data.errors) {
+            if (data.errors.full_name) { showError('signupNameErr', data.errors.full_name); document.getElementById('signupName').classList.add('error'); }
+            if (data.errors.email) { showError('signupEmailErr', data.errors.email); document.getElementById('signupEmail').classList.add('error'); }
+            if (data.errors.password) { showError('signupPasswordErr', data.errors.password); document.getElementById('signupPassword').classList.add('error'); }
+            if (data.errors.confirm_password) { showError('signupConfirmPasswordErr', data.errors.confirm_password); document.getElementById('signupConfirmPassword').classList.add('error'); }
+            shakeForm('signupForm');
+        } else {
+            showToast((data && data.error) ? data.error : 'Could not create account.');
+            shakeForm('signupForm');
+        }
+    }).catch(function () {
+        generateCaptcha('signup');
+        showToast('Network error.');
+        shakeForm('signupForm');
+    }).finally(function () {
+        if (submitBtn) submitBtn.disabled = false;
+    });
 });
 
 // ===== FORGOT =====
-document.getElementById('forgotForm').addEventListener('submit', function(e) {
+document.getElementById('forgotForm').addEventListener('submit', function (e) {
     e.preventDefault();
     clearAllErrors('forgotForm');
     let valid = true;
@@ -686,14 +936,109 @@ document.getElementById('forgotForm').addEventListener('submit', function(e) {
     const captchaInput = document.getElementById('forgotCaptchaInput').value.trim();
 
     if (!email || !isValidEmail(email)) { showError('forgotEmailErr'); document.getElementById('forgotEmail').classList.add('error'); valid = false; }
-    if (!captchaInput) { showError('forgotCaptchaErr','Please enter the captcha code'); valid = false; }
-    else if (captchaInput !== captchas.forgot) { showError('forgotCaptchaErr','Captcha does not match.'); valid = false; generateCaptcha('forgot'); }
+    if (!captchaInput) { showError('forgotCaptchaErr', 'Please enter the captcha code'); valid = false; }
+    else if (captchaInput !== captchas.forgot) { showError('forgotCaptchaErr', 'Captcha does not match.'); valid = false; generateCaptcha('forgot'); }
 
     if (!valid) { shakeForm('forgotForm'); return; }
-    showToast('Reset link sent to your email!');
-    generateCaptcha('forgot');
-    this.reset();
+
+    const submitBtn = this.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+
+    apiJson('/api/auth/forgot-password', {
+        method: 'POST',
+        body: { email: email }
+    }).then(function (result) {
+        const res = result.res;
+        const data = result.data;
+        generateCaptcha('forgot');
+        if (res.status === 200 && data.message) {
+            showToast(data.message);
+            document.getElementById('forgotForm').reset();
+        } else {
+            showError('forgotEmailErr', (data && data.error) ? data.error : 'Request failed.');
+            shakeForm('forgotForm');
+        }
+    }).catch(function () {
+        generateCaptcha('forgot');
+        showToast('Network error.');
+        shakeForm('forgotForm');
+    }).finally(function () {
+        if (submitBtn) submitBtn.disabled = false;
+    });
 });
+
+// ===== RESET PASSWORD (token from /reset-password?token=...) =====
+function initPasswordResetFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('token');
+    if (!token) return;
+
+    const overlay = document.createElement('div');
+    overlay.id = 'resetPasswordOverlay';
+    overlay.className = 'modal active';
+    overlay.innerHTML = `
+        <div class="modal-content" style="max-width:420px;">
+            <div class="modal-header">
+                <h3>Reset Password</h3>
+                <button type="button" class="close-modal" aria-label="Close">&times;</button>
+            </div>
+            <form id="resetPasswordForm">
+                <div class="form-group">
+                    <label>New password <span class="required">*</span></label>
+                    <input type="password" id="resetNewPassword" required minlength="8" autocomplete="new-password" />
+                </div>
+                <div class="form-group">
+                    <label>Confirm password <span class="required">*</span></label>
+                    <input type="password" id="resetConfirmPassword" required minlength="8" autocomplete="new-password" />
+                </div>
+                <p id="resetPasswordErr" class="error-msg show" style="display:none;margin-bottom:12px;"></p>
+                <button type="submit" class="btn-primary">Update password</button>
+            </form>
+        </div>`;
+    document.body.appendChild(overlay);
+
+    function closeOverlay() {
+        overlay.remove();
+        history.replaceState({}, '', '/');
+        showPage('loginPage');
+    }
+
+    overlay.querySelector('.close-modal').addEventListener('click', closeOverlay);
+    overlay.addEventListener('click', function (ev) {
+        if (ev.target === overlay) closeOverlay();
+    });
+
+    overlay.querySelector('#resetPasswordForm').addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        const np = document.getElementById('resetNewPassword').value;
+        const cp = document.getElementById('resetConfirmPassword').value;
+        const errEl = document.getElementById('resetPasswordErr');
+        errEl.style.display = 'none';
+
+        apiJson('/api/auth/reset-password', {
+            method: 'POST',
+            body: { token: token, new_password: np, confirm_password: cp }
+        }).then(function (result) {
+            const res = result.res;
+            const data = result.data;
+            if (res.status === 200) {
+                showToast(data.message || 'Password has been reset successfully.');
+                closeOverlay();
+            } else {
+                errEl.textContent = (data && data.error) ? data.error : 'Reset failed.';
+                errEl.style.display = 'block';
+            }
+        }).catch(function () {
+            errEl.textContent = 'Network error.';
+            errEl.style.display = 'block';
+        });
+    });
+
+    document.getElementById('authWrapper').style.display = 'flex';
+    document.getElementById('dashboardWrapper').classList.remove('active');
+}
+
+initPasswordResetFromUrl();
 
 // Clear errors on input
 document.querySelectorAll('input').forEach(input => {
